@@ -679,6 +679,26 @@ std::int32_t MSWindowsScreen::getJumpZoneSize() const
     return 1;
 }
 
+namespace {
+// Patch local: estado real do botao segundo o Windows (botao logico, ja
+// considerando mouse canhoto). Botao desconhecido conta como pressionado
+// para manter o comportamento original.
+bool osMouseButtonDown(std::uint32_t id)
+{
+    const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    int vk = 0;
+    switch (id) {
+    case kButtonLeft:       vk = swapped ? VK_RBUTTON : VK_LBUTTON; break;
+    case kButtonRight:      vk = swapped ? VK_LBUTTON : VK_RBUTTON; break;
+    case kButtonMiddle:     vk = VK_MBUTTON; break;
+    case kButtonExtra0:     vk = VK_XBUTTON1; break;
+    case kButtonExtra0 + 1: vk = VK_XBUTTON2; break;
+    default:                return true;
+    }
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+} // namespace
+
 bool MSWindowsScreen::isAnyMouseButtonDown(std::uint32_t& buttonID) const
 {
     static const char* buttonToName[] = {
@@ -692,6 +712,15 @@ bool MSWindowsScreen::isAnyMouseButtonDown(std::uint32_t& buttonID) const
 
     for (std::uint32_t i = 1; i < sizeof(m_buttons) / sizeof(m_buttons[0]); ++i) {
         if (m_buttons[i]) {
+            // Patch local: se o hook perdeu o "soltar" do botao, o cursor
+            // ficava preso na borda ate o proximo clique. Com o cursor nesta
+            // tela o Windows sabe o estado real: se ele diz solto, limpa.
+            if (m_isOnScreen && !osMouseButtonDown(i)) {
+                LOG_NOTE("[diag] \"%s\" estava preso como pressionado (Windows diz solto); destravando",
+                         buttonToName[i]);
+                const_cast<MSWindowsScreen*>(this)->m_buttons[i] = false;
+                continue;
+            }
             buttonID = i;
             LOG_DEBUG("locked by \"%s\"", buttonToName[i]);
             return true;
