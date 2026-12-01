@@ -173,7 +173,13 @@ bool KeyMap::addKeyCombinationEntry(KeyID id, std::int32_t group, const KeyID* k
 
         bool found = false;
         for (std::int32_t gd = 0; gd < n && !found; ++gd) {
-            std::int32_t eg = (group + gd) % getNumGroups();
+            // Patch local: getNumGroups() vale 0 enquanto o mapa esta sendo
+            // montado (so e preenchido em finish()), e este "%" dava divisao
+            // por zero. Usa o numGroups local, que ja e no minimo group + 1.
+            std::int32_t eg = (group + gd) % numGroups;
+            if (static_cast<size_t>(eg) >= key_group_table.size()) {
+                continue;
+            }
             const KeyEntryList& entries = key_group_table[eg];
             for (size_t j = 0; j < entries.size(); ++j) {
                 if (entries[j].size() == 1) {
