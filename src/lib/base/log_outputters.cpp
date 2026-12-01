@@ -26,7 +26,7 @@
 namespace inputleap {
 
 enum EFileLogOutputter {
-    kFileSizeLimit = 1024 // kb
+    kFileSizeLimit = 10240 // kb (patch local: era 1024)
 };
 
 StopLogOutputter::StopLogOutputter()

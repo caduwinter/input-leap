@@ -95,6 +95,30 @@ ServerApp::parseArgs(int argc, const char* const* argv)
         m_bye(kExitArgs);
     }
     else {
+#if SYSAPI_WIN32
+        // Patch local: sem --log, grava em <pasta do exe>\log\input-leaps.log
+        // (ou no caminho de INPUTLEAP_LOG; INPUTLEAP_LOG vazio desliga).
+        if (args().m_logFile == nullptr) {
+            static std::string s_defaultLog;
+            if (const char* env = std::getenv("INPUTLEAP_LOG")) {
+                s_defaultLog = env;
+            } else {
+                char exe[MAX_PATH] = {};
+                DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
+                std::string dir(exe, n);
+                auto slash = dir.find_last_of("\\/");
+                if (n > 0 && slash != std::string::npos) {
+                    dir.resize(slash);
+                    std::string logDir = dir + "\\log";
+                    CreateDirectoryA(logDir.c_str(), nullptr);
+                    s_defaultLog = logDir + "\\input-leaps.log";
+                }
+            }
+            if (!s_defaultLog.empty()) {
+                args().m_logFile = s_defaultLog.c_str();
+            }
+        }
+#endif
         if (!args().network_address.empty()) {
             try {
                 *listen_address_ = NetworkAddress(args().network_address, kDefaultPort);
