@@ -916,7 +916,11 @@ MSWindowsKeyState::getKeyMap(inputleap::KeyMap& keyMap)
 	std::int32_t numGroups = (std::int32_t)m_groups.size();
 	for (std::int32_t g = 0; g < numGroups; ++g) {
 		item.m_group = g;
-		ActivateKeyboardLayout(m_groups[g], 0);
+		// Patch local: sem ActivateKeyboardLayout aqui. Ativar cada layout em
+		// sequencia trocava o layout do sistema inteiro (o InputLeap segura o
+		// foco quando o cursor esta no outro PC) e o "restaurar" no fim podia
+		// parar no layout errado. As consultas abaixo usam o HKL do grupo.
+		const HKL groupLayout = m_groups[g];
 
 		// clear tables
 		memset(m_buttonToVK, 0, sizeof(m_buttonToVK));
@@ -924,7 +928,7 @@ MSWindowsKeyState::getKeyMap(inputleap::KeyMap& keyMap)
 
 		// map buttons (scancodes) to virtual keys
 		for (KeyButton i = 1; i < 256; ++i) {
-			UINT vk = MapVirtualKey(i, 1);
+			UINT vk = MapVirtualKeyEx(i, MAPVK_VSC_TO_VK, groupLayout);
 			if (vk == 0) {
 				// unmapped
 				continue;
@@ -939,7 +943,7 @@ MSWindowsKeyState::getKeyMap(inputleap::KeyMap& keyMap)
 				// caused bug #2799 (right shift broken for osx).
 				// we must not repeat this same mistake and must fix platform
 				// specific bugs in code that only affects that platform.
-				if (MapVirtualKey(VK_RSHIFT, 0) == i) {
+				if (MapVirtualKeyEx(VK_RSHIFT, MAPVK_VK_TO_VSC, groupLayout) == i) {
 					vk = VK_RSHIFT;
 				}
 				else {
@@ -1019,7 +1023,7 @@ MSWindowsKeyState::getKeyMap(inputleap::KeyMap& keyMap)
 			}
 
 			// get the button
-			KeyButton button = static_cast<KeyButton>(MapVirtualKey(i, 0));
+			KeyButton button = static_cast<KeyButton>(MapVirtualKeyEx(i, MAPVK_VK_TO_VSC, groupLayout));
 			if (button == 0) {
 				continue;
 			}
@@ -1192,10 +1196,14 @@ MSWindowsKeyState::getKeyMap(inputleap::KeyMap& keyMap)
 				}
 			}
 		}
+		// Patch local: composicoes de tecla morta dentro do proprio grupo
+		// (ver addDeadKeyCompositions).
+		addDeadKeyCompositions(keyMap, g);
 	}
 
-	// restore keyboard layout
-	ActivateKeyboardLayout(activeLayout, 0);
+	// Patch local: nao ha layout para restaurar. O mapa e montado sem
+	// ActivateKeyboardLayout (MapVirtualKeyEx/ToUnicodeEx com o HKL de cada
+	// grupo), entao montar o mapa nao troca mais o layout do Windows.
 }
 
 void
@@ -1374,6 +1382,109 @@ MSWindowsKeyState::getIDForKey(inputleap::KeyMap::KeyItem& item,
 		// return no key instead.
 		return kKeyNone;
 	}
+}
+
+// Patch local: composicoes de tecla morta.
+//
+// Em layouts com teclas mortas (US-International, ABNT2) alguns caracteres
+// nao tem tecla propria: ' " ` ~ ^ saem com "morta + espaco" e a~ e^ com
+// "morta + letra". Sem uma entrada no mapa para eles, o cliente procura o
+// caractere em outro layout instalado e troca o layout do Windows para
+// digita-lo -- e nunca volta (ver Keystroke::kGroup em fakeKey) -- ou a
+// tecla sai antes da troca terminar e nao aparece nada. Aqui cada composicao
+// do layout vira uma combinacao "morta + base" dentro do proprio grupo.
+// addKeyCombinationEntry ignora caracteres que ja tem tecla propria.
+void
+MSWindowsKeyState::addDeadKeyCompositions(inputleap::KeyMap& keyMap, std::int32_t group)
+{
+	if (m_ToUnicodeEx == nullptr) {
+		return;
+	}
+	const HKL hkl = m_groups[group];
+
+	struct Press {
+		UINT  vk;
+		UINT  scanCode;
+		bool  shift;
+		bool  altGr;
+		KeyID id;
+	};
+
+	// mesmo estado de modificadores usado pelo laco principal de getKeyMap
+	auto setState = [](BYTE* keys, const Press& p) {
+		memset(keys, 0, 256);
+		if (p.shift) {
+			keys[VK_SHIFT] = 0x80u;
+		}
+		if (p.altGr) {
+			keys[VK_CONTROL] = 0x80u;
+			keys[VK_MENU]    = 0x80u;
+		}
+	};
+
+	// esvazia uma tecla morta pendente no buffer de teclado desta thread
+	auto clearDead = [&]() {
+		BYTE  empty[256] = { };
+		WCHAR tmp[4];
+		for (int k = 0; k < 4; ++k) {
+			if (m_ToUnicodeEx(VK_SPACE, 0x39, empty, tmp, 4, 0, hkl) >= 0) {
+				break;
+			}
+		}
+	};
+
+	std::vector<Press> deads;
+	std::vector<Press> bases;
+	BYTE  keys[256];
+	WCHAR buf[4];
+
+	for (UINT sc = 1; sc < 256; ++sc) {
+		const UINT vk = m_buttonToVK[sc];
+		if (vk == 0 || (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE)) {
+			continue;
+		}
+		for (int s = 0; s < 4; ++s) {
+			Press p = { vk, sc, (s & 1) != 0, (s & 2) != 0, kKeyNone };
+			setState(keys, p);
+			const int n = m_ToUnicodeEx(vk, sc, keys, buf, 4, 0, hkl);
+			if (n < 0) {
+				p.id = inputleap::KeyMap::getDeadKey(static_cast<KeyID>(buf[0]));
+				deads.push_back(p);
+				clearDead();
+			}
+			else if (n == 1 && !p.altGr && buf[0] >= 0x20) {
+				p.id = static_cast<KeyID>(buf[0]);
+				bases.push_back(p);
+			}
+		}
+	}
+
+	int added = 0;
+	for (const Press& d : deads) {
+		for (const Press& b : bases) {
+			setState(keys, d);
+			if (m_ToUnicodeEx(d.vk, d.scanCode, keys, buf, 4, 0, hkl) >= 0) {
+				continue;
+			}
+			setState(keys, b);
+			const int n = m_ToUnicodeEx(b.vk, b.scanCode, keys, buf, 4, 0, hkl);
+			if (n != 1 && n != 2) {
+				clearDead();
+			}
+			if (n != 1) {
+				continue;
+			}
+			const KeyID composed = static_cast<KeyID>(buf[0]);
+			if (composed == kKeyNone || composed == b.id || composed == d.id) {
+				continue;
+			}
+			const KeyID sequence[2] = { d.id, b.id };
+			if (keyMap.addKeyCombinationEntry(composed, group, sequence, 2)) {
+				++added;
+			}
+		}
+	}
+	LOG_DEBUG("group %d: %d dead key compositions added", group, added);
 }
 
 void

@@ -180,6 +180,9 @@ private:
 
 	void				addKeyEntry(inputleap::KeyMap& keyMap, inputleap::KeyMap::KeyItem& item);
 
+	// Patch local: registra "tecla morta + base" como combinacao no grupo.
+	void				addDeadKeyCompositions(inputleap::KeyMap& keyMap, std::int32_t group);
+
 	void				init();
 
 private:
