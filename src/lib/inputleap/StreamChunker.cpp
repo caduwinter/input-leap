@@ -29,10 +29,30 @@
 
 #include <fstream>
 #include <stdexcept>
+#include <cstdlib>
 
 namespace inputleap {
 
 static const size_t g_chunkSize = 32 * 1024; //32kb
+
+// Clipboard: pedacos maiores = menos eventos na fila do mouse por troca = menos
+// trava na borda ao cruzar com uma imagem grande copiada. Ajustavel por
+// INPUTLEAP_CLIP_CHUNK_KB (KB); default 32 KB, o tamanho original (1 MB nao
+// resolvia a trava e arriscava o cliente stock). Nao afeta envio de arquivo.
+static size_t clipboard_chunk_size()
+{
+    static const size_t sz = [] {
+        size_t kb = 32;
+        if (const char* env = std::getenv("INPUTLEAP_CLIP_CHUNK_KB")) {
+            long v = std::atol(env);
+            if (v >= 1 && v <= 65536) {
+                kb = static_cast<size_t>(v);
+            }
+        }
+        return kb * 1024;
+    }();
+    return sz;
+}
 
 bool StreamChunker::s_isChunkingFile = false;
 bool StreamChunker::s_interruptFile = false;
@@ -117,7 +137,7 @@ void StreamChunker::sendClipboard(std::string& data, std::size_t size, Clipboard
 
     // send clipboard chunk with a fixed size
     size_t sentLength = 0;
-    size_t chunkSize = g_chunkSize;
+    size_t chunkSize = clipboard_chunk_size();
 
     while (true) {
         events->add_event(EventType::FILE_KEEPALIVE, event_target);
