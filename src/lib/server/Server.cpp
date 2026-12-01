@@ -54,6 +54,36 @@
 
 namespace inputleap {
 
+namespace {
+// Diag local: registra por que o cursor encostou na borda e NAO trocou de
+// tela. Limitado a 1 linha a cada 5s por motivo para nao inundar o log.
+std::string g_noSwitchWhy;
+double g_noSwitchAt = 0.0;
+unsigned g_noSwitchHits = 0;
+
+void diagNoSwitch(const std::string& why)
+{
+    const double now = current_time_seconds();
+    ++g_noSwitchHits;
+    if (why != g_noSwitchWhy || now - g_noSwitchAt >= 5.0) {
+        LOG_NOTE("[diag] cursor na borda sem trocar: %s (%u tentativas)",
+                 why.c_str(), g_noSwitchHits);
+        g_noSwitchWhy = why;
+        g_noSwitchAt = now;
+        g_noSwitchHits = 0;
+    }
+}
+
+void diagSwitchOk()
+{
+    if (!g_noSwitchWhy.empty()) {
+        LOG_NOTE("[diag] troca liberada (antes: %s)", g_noSwitchWhy.c_str());
+        g_noSwitchWhy.clear();
+        g_noSwitchHits = 0;
+    }
+}
+} // namespace
+
 Server::Server(
 		Config& config,
 		PrimaryClient* primaryClient,
@@ -183,6 +213,29 @@ Server::Server(
 		m_lockedToScreen = true;
 	}
 
+
+    // Jiggle opcional: INPUTLEAP_JIGGLE="segundos:pixels" (ex. "8:4").
+    // So age com uma tela de cliente ativa; injeta via protocolo, sem tocar no SO.
+    if (const char* jiggle_cfg = std::getenv("INPUTLEAP_JIGGLE")) {
+        double secs = std::atof(jiggle_cfg);
+        int px = 4;
+        if (const char* colon = std::strchr(jiggle_cfg, ':')) {
+            px = std::atoi(colon + 1);
+        }
+        if (secs < 1.0) secs = 8.0;
+        if (px < 1) px = 4;
+        m_jigglePixels = px;
+        m_jiggleTimer = m_events->newTimer(secs, nullptr);
+        m_events->add_handler(EventType::TIMER, m_jiggleTimer,
+                              [this](const auto& e){ onJiggle(); });
+        LOG_NOTE("jiggle ativo: intervalo=%.1fs pixels=%d", secs, px);
+    }
+
+    {
+        std::int32_t sx, sy, sw, sh;
+        m_primaryClient->getShape(sx, sy, sw, sh);
+        LOG_NOTE("[diag] tela principal: %d,%d %dx%d", sx, sy, sw, sh);
+    }
 }
 
 Server::~Server()
@@ -205,6 +258,11 @@ Server::~Server()
     m_events->remove_handler(EventType::PRIMARY_SCREEN_FAKE_INPUT_BEGIN, &input_filter_);
     m_events->remove_handler(EventType::PRIMARY_SCREEN_FAKE_INPUT_END, &input_filter_);
     m_events->remove_handler(EventType::TIMER, this);
+    if (m_jiggleTimer != nullptr) {
+        m_events->remove_handler(EventType::TIMER, m_jiggleTimer);
+        m_events->deleteTimer(m_jiggleTimer);
+        m_jiggleTimer = nullptr;
+    }
 	stopSwitch();
 
 	// force immediate disconnection of secondary clients
@@ -426,6 +484,8 @@ void Server::switchScreen(BaseClientProxy* dst, std::int32_t x, std::int32_t y, 
 	// since that's a waste of time we skip that and just warp the
 	// mouse.
 	if (m_active != dst) {
+		const double diagStart = current_time_seconds();
+
 		// leave active screen
 		if (!m_active->leave()) {
 			// cannot leave screen
@@ -459,12 +519,33 @@ void Server::switchScreen(BaseClientProxy* dst, std::int32_t x, std::int32_t y, 
 		if (m_enableClipboard) {
 			// send the clipboard data to new active screen
 			for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-				// Hackity hackity hack
-				if (m_clipboards[id].m_clipboard.marshall().size() > m_maximumClipboardSize) {
+				ClipboardInfo& clip = m_clipboards[id];
+				// So re-serializa quando o conteudo muda (por sequencia), em vez de
+				// a cada cruzada. Antes isto marshalava a imagem inteira toda troca
+				// (o "Hackity hackity hack"), o que travava o cursor na borda.
+				if (!clip.m_marshalSizeValid || clip.m_marshalSizeSeq != clip.m_clipboardSeqNum) {
+					clip.m_marshalSize = clip.m_clipboard.marshall().size();
+					clip.m_marshalSizeSeq = clip.m_clipboardSeqNum;
+					clip.m_marshalSizeValid = true;
+				}
+				const std::size_t clipSize = clip.m_marshalSize;
+				if (clipSize > m_maximumClipboardSize) {
+					// avisa uma vez por conteudo copiado, nao a cada troca
+					static std::uint32_t s_lastWarnSeq[kClipboardEnd] = {};
+					if (s_lastWarnSeq[id] != clip.m_clipboardSeqNum + 1) {
+						s_lastWarnSeq[id] = clip.m_clipboardSeqNum + 1;
+						LOG_NOTE("[diag] clipboard %d grande demais, NAO enviado: %zu bytes > limite %zu",
+						         id, clipSize, m_maximumClipboardSize);
+					}
 					continue;
 				}
-				m_active->setClipboard(id, &m_clipboards[id].m_clipboard);
+				m_active->setClipboard(id, &clip.m_clipboard);
 			}
+		}
+
+		const double diagMs = (current_time_seconds() - diagStart) * 1000.0;
+		if (diagMs > 150.0) {
+			LOG_NOTE("[diag] troca para \"%s\" levou %.0f ms", getName(m_active).c_str(), diagMs);
 		}
 
         Server::SwitchToScreenInfo info{m_active->getName()};
@@ -760,6 +841,17 @@ bool Server::isSwitchOkay(BaseClientProxy* newScreen, EDirection dir, std::int32
 		// there's no neighbor.  we don't want to switch and we don't
 		// want to try to switch later.
 		LOG_DEBUG1("no neighbor %s", Config::dirName(dir));
+		if (hasAnyNeighbor(m_active, dir)) {
+			std::string connected;
+			for (const auto& c : m_clients) {
+				if (!connected.empty()) {
+					connected += ", ";
+				}
+				connected += c.first;
+			}
+			diagNoSwitch(std::string("vizinho em ") + Config::dirName(dir) +
+			             " NAO conectado (conectados: " + connected + ")");
+		}
 		stopSwitch();
 		return false;
 	}
@@ -820,6 +912,7 @@ bool Server::isSwitchOkay(BaseClientProxy* newScreen, EDirection dir, std::int32
 		if ((getCorner(m_active, xActive, yActive, size) & corners) != 0) {
 			// yep, no switching
 			LOG_DEBUG1("locked in corner");
+			diagNoSwitch("canto travado (switchCorners)");
 			preventSwitch = true;
 			stopSwitch();
 		}
@@ -828,6 +921,11 @@ bool Server::isSwitchOkay(BaseClientProxy* newScreen, EDirection dir, std::int32
 	// ignore if mouse is locked to screen and don't try to switch later
 	if (!preventSwitch && isLockedToScreen()) {
 		LOG_DEBUG1("locked to screen");
+		if (isLockedToScreenServer()) {
+			diagNoSwitch("travado por Scroll Lock / atalho de trava");
+		} else {
+			diagNoSwitch("travado por botao do mouse que o Input Leap acha que esta pressionado");
+		}
 		preventSwitch = true;
 		stopSwitch();
 	}
@@ -841,10 +939,14 @@ bool Server::isSwitchOkay(BaseClientProxy* newScreen, EDirection dir, std::int32
 			(this->m_switchNeedsAlt && ((mods & KeyModifierAlt) != KeyModifierAlt))
 		)) {
 		LOG_DEBUG1("need modifiers to switch");
+		diagNoSwitch("precisa de Shift/Ctrl/Alt para trocar");
 		preventSwitch = true;
 		stopSwitch();
 	}
 
+	if (!preventSwitch) {
+		diagSwitchOk();
+	}
 	return !preventSwitch;
 }
 
@@ -1130,6 +1232,7 @@ Server::processOptions()
 							   "maximum shared clipboard size is set to 0");
 			} else {
 				m_maximumClipboardSize = static_cast<size_t>(value);
+				LOG_NOTE("[diag] limite de clipboard: %zu bytes", m_maximumClipboardSize);
 			}
 		}
 	}
@@ -1147,6 +1250,12 @@ void Server::handle_shape_changed(BaseClientProxy* client)
 	}
 
 	LOG_DEBUG("screen \"%s\" shape changed", getName(client).c_str());
+	{
+		std::int32_t sx, sy, sw, sh;
+		client->getShape(sx, sy, sw, sh);
+		LOG_NOTE("[diag] tela \"%s\" mudou de tamanho: %d,%d %dx%d",
+		         getName(client).c_str(), sx, sy, sw, sh);
+	}
 
 	// update jump coordinate
 	std::int32_t x, y;
@@ -1283,6 +1392,20 @@ void Server::handle_screensaver_activated_event()
 void Server::handle_screensaver_deactivated_event()
 {
 	onScreensaver(false);
+}
+
+void Server::onJiggle()
+{
+    // so mexe se uma tela REMOTA (cliente) estiver ativa
+    if (m_active == nullptr || m_active == m_primaryClient) {
+        return;
+    }
+    // quadrado R,D,L,U -> volta a origem a cada 4 ticks (nao caminha pela tela)
+    static const int dx[4] = { 1, 0, -1, 0 };
+    static const int dy[4] = { 0, 1, 0, -1 };
+    const int p = m_jiggleStep;
+    m_jiggleStep = (m_jiggleStep + 1) & 3;
+    m_active->mouseRelativeMove(dx[p] * m_jigglePixels, dy[p] * m_jigglePixels);
 }
 
 void Server::handle_switch_wait_event()

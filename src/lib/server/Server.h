@@ -331,6 +331,7 @@ private:
     void onMouseUp(ButtonID);
     bool onMouseMovePrimary(std::int32_t x, std::int32_t y);
     void onMouseMoveSecondary(std::int32_t dx, std::int32_t dy);
+    void onJiggle();
     void onMouseWheel(std::int32_t xDelta, std::int32_t yDelta);
     void on_file_chunk_sending(const FileChunk& chunk);
     void onFileReceiveCompleted();
@@ -383,6 +384,11 @@ private:
         std::string m_clipboardData;
         std::string m_clipboardOwner;
         std::uint32_t m_clipboardSeqNum;
+        // Cache do tamanho serializado, por sequencia: evita re-serializar a
+        // imagem inteira a cada troca de tela so para checar o limite.
+        std::size_t m_marshalSize = 0;
+        std::uint32_t m_marshalSizeSeq = 0;
+        bool m_marshalSizeValid = false;
     };
 
     // the primary screen client
@@ -436,6 +442,11 @@ private:
     // state for delayed screen switching
     double m_switchWaitDelay;
     EventQueueTimer* m_switchWaitTimer;
+
+    // --- jiggle: mantem cliente ativo injetando via protocolo (sem SO) ---
+    EventQueueTimer* m_jiggleTimer = nullptr;
+    int m_jigglePixels = 0;
+    int m_jiggleStep = 0;
     std::int32_t m_switchWaitX, m_switchWaitY;
 
     // state for double-tap screen switching
